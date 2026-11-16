@@ -4,6 +4,7 @@
 const http = require('node:http');
 const fs = require('node:fs');
 const path = require('node:path');
+const { spawn } = require('node:child_process');
 
 const CACHE = path.join(__dirname, '.cache');
 fs.mkdirSync(CACHE, { recursive: true });
@@ -113,6 +114,25 @@ async function route(req, res) {
       live: latest.live,
       historyTotal: history.length,
     });
+  }
+
+  // 待机条「看」按钮：起一个后台脚本，往当前桌面会话排一条看屏幕请求。
+  // 不在服务进程里 await，窗口点完立刻拿到 200，失败只落 .cache/look-request.log。
+  if (p === '/look' && req.method === 'POST') {
+    const script = path.resolve(__dirname, '..', 'tools', 'look-now.mjs');
+    try {
+      const child = spawn(process.execPath, [script], {
+        cwd: path.resolve(__dirname, '..'),
+        detached: true,
+        stdio: 'ignore',
+        windowsHide: true,
+      });
+      child.unref();
+      console.log('[look] requested t=' + Date.now());
+      return send(res, 200, { ok: true, queued: true });
+    } catch (e) {
+      return send(res, 500, { ok: false, error: String(e?.message ?? e) });
+    }
   }
 
   return send(res, 404, { ok: false, error: 'not found' });

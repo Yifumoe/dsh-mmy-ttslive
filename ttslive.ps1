@@ -14,10 +14,15 @@ try { [void][MmyDpi]::SetProcessDPIAware() } catch {}
 # whatever is below the caption window. Toggled from the tray menu only, because
 # once it is on the window itself no longer receives clicks.
 try {
-  Add-Type -TypeDefinition 'using System; using System.Runtime.InteropServices; public static class MmyWin { [DllImport("user32.dll", EntryPoint="GetWindowLongW")] public static extern int GetWindowLong(IntPtr hWnd, int nIndex); [DllImport("user32.dll", EntryPoint="SetWindowLongW")] public static extern int SetWindowLong(IntPtr hWnd, int nIndex, int dwNewLong); }' -ErrorAction Stop
+  Add-Type -TypeDefinition 'using System; using System.Runtime.InteropServices; public static class MmyWin { [DllImport("user32.dll", EntryPoint="GetWindowLongW")] public static extern int GetWindowLong(IntPtr hWnd, int nIndex); [DllImport("user32.dll", EntryPoint="SetWindowLongW")] public static extern int SetWindowLong(IntPtr hWnd, int nIndex, int dwNewLong); [DllImport("user32.dll")] public static extern bool SetWindowPos(IntPtr hWnd, IntPtr hWndInsertAfter, int X, int Y, int cx, int cy, uint uFlags); [DllImport("user32.dll")] public static extern IntPtr GetCapture(); [DllImport("user32.dll")] public static extern bool ReleaseCapture(); }' -ErrorAction Stop
 } catch {}
-$script:clickThrough = $false
+$script:clickThrough = $true
 $script:itClick = $null
+# 2026-11-09: capture watchdog state. A window that keeps the mouse capture
+# after a resize/drag makes the left button unusable across the whole desktop.
+$script:dragging = $false
+$script:capSince = $null
+$script:capTick = 0
 
 
 $root = $PSScriptRoot
@@ -140,14 +145,32 @@ function Set-ClickThrough([bool]$on) {
   try {
     $hwnd = (New-Object System.Windows.Interop.WindowInteropHelper($w)).Handle
     if ($hwnd -eq [IntPtr]::Zero) { return }
+    # 2026-11-09: a stale mouse capture is the thing that makes the left button
+    # feel dead everywhere. Never flip the style while we still hold it.
+    try {
+      if ($script:rzMode) { $script:rzMode = '' }
+      if ([MmyWin]::GetCapture() -eq $hwnd) { [void][MmyWin]::ReleaseCapture() }
+      $null = $w.ReleaseMouseCapture()
+    } catch {}
     $ex = [MmyWin]::GetWindowLong($hwnd, -20)
     if ($on) { $ex = $ex -bor 0x20 } else { $ex = $ex -band (-bnot 0x20) }
+    # 2026-11-09: do not steal activation (WS_EX_NOACTIVATE); a caption window
+    # that grabs focus while TTS plays is what made clicks land nowhere.
+    $ex = $ex -bor 0x08000000
     [void][MmyWin]::SetWindowLong($hwnd, -20, $ex)
+    # 2026-11-09: SetWindowLong alone does not always re-evaluate the extended
+    # style; SWP_FRAMECHANGED forces the window manager to pick it up.
+    [void][MmyWin]::SetWindowPos($hwnd, [IntPtr]::Zero, 0, 0, 0, 0, 0x37)
     $script:clickThrough = $on
     $script:state.clickThrough = $on
+    # 2026-11-09: also turn off WPF hit testing so the window stops receiving
+    # mouse events even if the Win32 style is momentarily lost.
+    try { $w.IsHitTestVisible = -not $on } catch {}
     if ($script:itClick) { $script:itClick.Checked = $on }
     Save-State
-    Log-Line ('click-through=' + $on + ' ex=0x' + ('{0:X}' -f $ex))
+    $now = [MmyWin]::GetWindowLong($hwnd, -20)
+    $ok = (($now -band 0x20) -ne 0) -eq $on
+    Log-Line ('click-through=' + $on + ' ex=0x' + ('{0:X}' -f $ex) + ' now=0x' + ('{0:X}' -f $now) + ' ok=' + $ok)
   } catch {
     Log-Line ('click-through err: ' + $_.Exception.Message)
   }
@@ -176,18 +199,42 @@ function Has-ButtonAncestor($src) {
 }
 
 function Hide-Window {
-  if ($script:win) { $script:win.Hide() }
+  if ($script:win) {
+    # 2026-11-09: hiding a window that still holds the mouse capture leaves the
+    # left button dead until the process dies. Drop it first.
+    try {
+      $script:rzMode = ''
+      if ([MmyWin]::GetCapture() -eq (New-Object System.Windows.Interop.WindowInteropHelper($script:win)).Handle) { [void][MmyWin]::ReleaseCapture() }
+      $null = $script:win.ReleaseMouseCapture()
+    } catch {}
+    $script:win.Hide()
+  }
 }
 
 function Show-Window {
   if (-not $script:win) { return }
   $script:win.Show()
   $script:win.Topmost = $true
-  try { $script:win.Activate() } catch {}
+  # 2026-11-09: Show() can rebuild the HWND and drop the extended style, so the
+  # click-through flag has to be re-applied every time the window comes back.
+  if ($script:clickThrough) { Set-ClickThrough $true }
+  # Only steal focus when the window is actually interactive; a click-through
+  # caption must never pull focus away from whatever the user is doing.
+  if (-not $script:clickThrough) { try { $script:win.Activate() } catch {} }
 }
 
 function Exit-App {
   try { if ($script:tray) { $script:tray.Visible = $false; $script:tray.Dispose() } } catch {}
+  # 2026-11-09: release the capture before shutdown so the desktop gets its
+  # left button back even if the process lingers for a moment.
+  try {
+    $script:rzMode = ''
+    if ($script:win) {
+      $eh = (New-Object System.Windows.Interop.WindowInteropHelper($script:win)).Handle
+      if ($eh -ne [IntPtr]::Zero -and [MmyWin]::GetCapture() -eq $eh) { [void][MmyWin]::ReleaseCapture() }
+      $null = $script:win.ReleaseMouseCapture()
+    }
+  } catch {}
   try { if ($script:win) { $script:win.Close() } } catch {}
   [System.Windows.Threading.Dispatcher]::CurrentDispatcher.InvokeShutdown()
 }
@@ -387,7 +434,10 @@ function Create-Window([string]$skinName) {
         if ($pt.X -le $edge -or $pt.Y -le $edge) { return }
         if ($pt.X -ge ([double]$win.ActualWidth - $edge)) { return }
         if ($pt.Y -ge ([double]$win.ActualHeight - $edge)) { return }
-        $script:win.DragMove()
+        # 2026-11-09: DragMove() runs its own message loop, so the capture
+        # watchdog must know a drag is in progress and stay out of the way.
+        $script:dragging = $true
+        try { $script:win.DragMove() } finally { $script:dragging = $false }
         Save-State
       } catch {}
     })
@@ -417,7 +467,13 @@ function Create-Window([string]$skinName) {
         $script:rzStart.h = [double]$win.Height
         $script:rzStart.cx = [int]$c.X
         $script:rzStart.cy = [int]$c.Y
-        $null = $win.CaptureMouse()
+        # 2026-11-09: if the capture is refused, do not leave rzMode armed;
+        # otherwise every later mouse move would try to resize with no capture.
+        if (-not $win.CaptureMouse()) {
+          $script:rzMode = ''
+          Log-Line 'rz down: capture failed'
+          return
+        }
         $_.Handled = $true
       } catch { Log-Line ('rz down err: ' + $_.Exception.Message) }
     })
@@ -428,6 +484,9 @@ function Create-Window([string]$skinName) {
         # MouseUp, so rzMode would stick and every later move would resize.
         if ([System.Windows.Input.Mouse]::LeftButton -ne [System.Windows.Input.MouseButtonState]::Pressed) {
           $script:rzMode = ''
+          # 2026-11-09 fix: clearing rzMode without releasing the capture left
+          # the window holding the mouse, which froze the left button.
+          try { $null = $win.ReleaseMouseCapture() } catch {}
           Log-Line 'rz abort: button no longer pressed'
           return
         }
@@ -454,11 +513,21 @@ function Create-Window([string]$skinName) {
         $_.Handled = $true
       } catch {}
     })
+  $win.Add_LostMouseCapture({
+      try {
+        if ($script:rzMode) {
+          $script:rzMode = ''
+          Log-Line 'rz abort: lost capture'
+        }
+      } catch {}
+    })
   $win.Add_PreviewMouseLeftButtonUp({
       try {
+        # 2026-11-09: always drop the capture, even when rzMode is already
+        # empty; a leftover capture is what freezes the left button.
+        try { $null = $win.ReleaseMouseCapture() } catch {}
         if (-not $script:rzMode) { return }
         $script:rzMode = ''
-        $null = $win.ReleaseMouseCapture()
         $script:state.w = [math]::Round([double]$win.Width, 0)
         $script:state.h = [math]::Round([double]$win.Height, 0)
         $script:state.left = [math]::Round([double]$win.Left, 1)
@@ -473,6 +542,20 @@ function Create-Window([string]$skinName) {
   $btnClose = $win.FindName('BtnClose')
   if ($btnClose) { $btnClose.Add_Click({ Exit-App }) }
 
+  # 待机条「看」按钮：POST /look 让服务端起 tools/look-now.mjs，往桌面会话排一条看屏幕请求
+  foreach ($lookName in @('BtnLook', 'BtnLookB')) {
+    $lookBtn = $win.FindName($lookName)
+    if ($lookBtn) {
+      $lookBtn.Add_Click({
+        try {
+          $uri = 'http://127.0.0.1:' + $script:port + '/look'
+          Invoke-RestMethod -Uri $uri -Method Post -Body '{}' -ContentType 'application/json' -TimeoutSec 5 | Out-Null
+          Log-Line 'look -> requested'
+        } catch { Log-Line ('look failed: ' + $_.Exception.Message) }
+      })
+    }
+  }
+
   if ([double]$win.Height -gt 0) {
     $script:skinH = [double]$win.Height
     $script:baseH = [double]$win.Height
@@ -481,6 +564,8 @@ function Create-Window([string]$skinName) {
   $win.ShowActivated = $false
   if ($null -eq $script:mX) { $script:mX = -9999.0; $script:mY = -9999.0 }
   # only expand the idle strip when the mouse really moves inside the window
+  # 2026-11-17: 待机条上有「看」按钮，鼠标一进来就展开会让按钮瞬间消失点不到。
+  # 改成：鼠标停在按钮上不展开；否则延迟 700ms 再展开。
   $win.Add_MouseMove({
       try {
         $p = $_.GetPosition($script:win)
@@ -488,7 +573,30 @@ function Create-Window([string]$skinName) {
         $dy = [math]::Abs($p.Y - $script:mY)
         $script:mX = $p.X
         $script:mY = $p.Y
-        if ($script:idle -and ($dx + $dy) -gt 6) { Set-Idle $false }
+        if (-not $script:idle) { return }
+        if (($dx + $dy) -le 6) { return }
+        if (Test-OnLookButton $p) {
+          if ($script:expandTimer) {
+            try { $script:expandTimer.Stop() } catch {}
+            $script:expandTimer = $null
+          }
+          return
+        }
+        if (-not $script:expandTimer) {
+          $t = New-Object System.Windows.Threading.DispatcherTimer
+          $t.Interval = [TimeSpan]::FromMilliseconds(700)
+          $t.Add_Tick({
+              try {
+                if ($script:expandTimer) {
+                  try { $script:expandTimer.Stop() } catch {}
+                  $script:expandTimer = $null
+                }
+                if ($script:idle) { Set-Idle $false }
+              } catch {}
+            })
+          $script:expandTimer = $t
+          $t.Start()
+        }
       } catch {}
     })
   return $win
@@ -497,6 +605,15 @@ function Create-Window([string]$skinName) {
 function Switch-Skin([string]$name) {
   if ($name -eq $script:skin) { return }
   $script:rzMode = ''
+  # 2026-11-09: drop any capture before the old window goes away; a closed
+  # window that still owns the capture leaves the left button dead.
+  try {
+    if ($script:win) {
+      $oh = (New-Object System.Windows.Interop.WindowInteropHelper($script:win)).Handle
+      if ($oh -ne [IntPtr]::Zero -and [MmyWin]::GetCapture() -eq $oh) { [void][MmyWin]::ReleaseCapture() }
+      $null = $script:win.ReleaseMouseCapture()
+    }
+  } catch {}
   if ($script:win) {
     $script:state.left = [math]::Round([double]$script:win.Left, 1)
     $script:state.top = [math]::Round([double]$script:win.Top, 1)
@@ -521,8 +638,28 @@ function Switch-Skin([string]$name) {
   # keep since across skin switch
 }
 
+function Test-OnLookButton([System.Windows.Point]$p) {
+  $w = $script:win
+  if (-not $w) { return $false }
+  foreach ($n in @('BtnLook', 'BtnLookB')) {
+    $b = $w.FindName($n)
+    if (-not $b -or $b.Visibility -ne 'Visible') { continue }
+    try {
+      $tp = $b.TranslatePoint((New-Object System.Windows.Point 0, 0), $w)
+      $pad = 6
+      if ($p.X -ge ($tp.X - $pad) -and $p.X -le ($tp.X + $b.ActualWidth + $pad) -and
+          $p.Y -ge ($tp.Y - $pad) -and $p.Y -le ($tp.Y + $b.ActualHeight + $pad)) { return $true }
+    } catch {}
+  }
+  return $false
+}
+
 function Set-Idle([bool]$on) {
   if ($script:idle -eq $on) { return }
+  if (-not $on -and $script:expandTimer) {
+    try { $script:expandTimer.Stop() } catch {}
+    $script:expandTimer = $null
+  }
   $w = $script:win
   if (-not $w) { return }
   if ($on -and $script:panelXaml -and $script:panelXaml.Visibility -eq 'Visible') { return }
@@ -940,6 +1077,36 @@ $timer = New-Object System.Windows.Threading.DispatcherTimer
 $timer.Interval = [TimeSpan]::FromMilliseconds(220)
 $timer.Add_Tick({
     try {
+      # 2026-11-09 capture watchdog: outside a resize/drag this window must
+      # never hold the mouse capture. If it does, the left button stops working
+      # for the whole desktop until the process exits. Runs about every 2s.
+      $script:capTick++
+      if ($script:capTick -ge 9) {
+        $script:capTick = 0
+        try {
+          if ($script:win) {
+            $hw = (New-Object System.Windows.Interop.WindowInteropHelper($script:win)).Handle
+            if ($hw -ne [IntPtr]::Zero) {
+              if ((-not $script:rzMode) -and (-not $script:dragging) -and ([MmyWin]::GetCapture() -eq $hw)) {
+                if ($null -eq $script:capSince) { $script:capSince = [DateTime]::Now }
+                elseif (([DateTime]::Now - $script:capSince).TotalSeconds -ge 1.5) {
+                  [void][MmyWin]::ReleaseCapture()
+                  try { $null = $script:win.ReleaseMouseCapture() } catch {}
+                  $script:capSince = $null
+                  Log-Line 'watchdog: released stale mouse capture'
+                }
+              } else {
+                $script:capSince = $null
+              }
+              # Re-assert click-through if Show()/Topmost dropped the style.
+              if ($script:clickThrough -and ((([MmyWin]::GetWindowLong($hw, -20)) -band 0x20) -eq 0)) {
+                Set-ClickThrough $true
+                Log-Line 'watchdog: click-through style was lost, re-applied'
+              }
+            }
+          }
+        } catch {}
+      }
       $uri = 'http://127.0.0.1:' + $script:port + '/next?since=' + $script:since
       $r = Invoke-RestMethod -Uri $uri -TimeoutSec 1
       if ($r.has) {
