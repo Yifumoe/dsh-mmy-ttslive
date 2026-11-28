@@ -68,12 +68,12 @@ DSH 里正常不用手动：`mmy_say` 说话前会自动拉起。端口默认 `7
 | 方法 | 路径 | 说明 |
 | --- | --- | --- |
 | GET | `/health` | `{ok, seq, skin}`，给 `say.js` 探活 |
-| GET | `/next?since=N` | 窗口**短轮询**（每 220ms）：有新段 `{has:true, seq, text, index, total, prev, next, duration, breaks, speed, live, ts}`；没有则 `{has:false, seq}` |
+| GET | `/next?since=N&instance=ID` | 窗口异步轮询最新字幕。带上次的 `seq` 和 `instance` 可识别服务重启。状态变化时返回 `{has:true, instance, seq, text, index, total, prev, next, duration, breaks, speed, live, ts}`，无变化时返回 `{has:false, instance, seq}`。旧客户端可省略 `instance` |
 | GET | `/history?limit=N` | `{items:[{seq, text, index, total, ts}], total}`；默认 20，上限 **60** |
-| POST | `/caption` | 入队一段：`{text, index?, total?, duration?, prev?, next?, breaks?, speed?}` → `{ok, seq}`；`text` 为空返回 400 |
+| POST | `/caption` | 更新当前字幕：`{text, index?, total?, duration?, prev?, next?, breaks?, speed?}` → `{ok, seq}`；`text` 为空返回 400 |
 | POST | `/clear` | 播放结束：`live=false` 且 `seq+1`，文本留在屏幕上 |
 | GET/POST | `/skin` | POST `{skin:"a"\|"b"}`，GET 返回 `{skin}`；兼容保留，**WPF 窗口不消费**，切皮肤用右键面板/托盘 |
-| GET | `/state` | `{skin, seq, text, index, total, live, historyTotal}`，窗口启动时对齐 `seq` 用 |
+| GET | `/state` | `{skin, seq, text, index, total, live, historyTotal}`，用于查看当前状态 |
 
 `breaks` 是句内停顿切点（0–1 比例），驱动字幕的波浪/进度轴；`speed` 用来对齐字速（默认 1.12）。
 

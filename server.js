@@ -4,13 +4,14 @@
 const http = require('node:http');
 const fs = require('node:fs');
 const path = require('node:path');
+const { randomUUID } = require('node:crypto');
 const { spawn } = require('node:child_process');
 
 const CACHE = path.join(__dirname, '.cache');
-fs.mkdirSync(CACHE, { recursive: true });
 
 const PORTS = [7788, 7789, 7790, 7791];
 const HISTORY_MAX = 60;
+const instance = randomUUID();
 const LOOK_TIMEOUT_MS = 120000;
 let look = { state: 'idle', at: 0, result: null, error: null };
 
@@ -69,9 +70,13 @@ async function route(req, res) {
   if (p === '/health') return send(res, 200, { ok: true, seq: latest.seq, skin });
 
   if (p === '/next') {
-    const since = Number(url.searchParams.get('since') || 0);
-    if (latest.seq > since) return send(res, 200, { has: true, ...latest });
-    return send(res, 200, { has: false, seq: latest.seq });
+    const cursor = Number(url.searchParams.get('since') || 0);
+    const since = Number.isSafeInteger(cursor) && cursor >= 0 ? cursor : 0;
+    const previousInstance = url.searchParams.get('instance');
+    if ((previousInstance && previousInstance !== instance) || latest.seq > since || (latest.seq > 0 && latest.seq < since)) {
+      return send(res, 200, { has: true, instance, ...latest });
+    }
+    return send(res, 200, { has: false, instance, seq: latest.seq });
   }
 
   if (p === '/history') {
@@ -188,19 +193,23 @@ async function route(req, res) {
   return send(res, 404, { ok: false, error: 'not found' });
 }
 
-function listen(i) {
-  if (i >= PORTS.length) {
-    console.error('[ttslive] 7788-7791 全被占用，放弃');
-    process.exit(1);
-  }
-  const port = PORTS[i];
-  const server = http.createServer((req, res) => {
+function createCaptionServer() {
+  return http.createServer((req, res) => {
     route(req, res).catch((err) => {
       try {
         send(res, 500, { ok: false, error: String(err && err.message) });
       } catch {}
     });
   });
+}
+
+function listen(i) {
+  if (i >= PORTS.length) {
+    console.error('[ttslive] 7788-7791 全被占用，放弃');
+    process.exit(1);
+  }
+  const port = PORTS[i];
+  const server = createCaptionServer();
   server.on('error', (err) => {
     if (err && err.code === 'EADDRINUSE') return listen(i + 1);
     console.error('[ttslive] 监听失败：', err && err.message);
@@ -212,4 +221,9 @@ function listen(i) {
   });
 }
 
-listen(0);
+if (require.main === module) {
+  fs.mkdirSync(CACHE, { recursive: true });
+  listen(0);
+}
+
+module.exports = { createCaptionServer };

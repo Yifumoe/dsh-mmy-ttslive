@@ -25,6 +25,7 @@
   ],
   "files": [
     "server.js",
+    "caption-client.ps1",
     "launch.ps1",
     "ttslive.ps1",
     "ui/",
@@ -45,6 +46,7 @@
   "scripts": {
     "start": "powershell -NoProfile -ExecutionPolicy Bypass -File ./launch.ps1",
     "start:server": "node server.js",
-    "check": "node --check server.js && node scripts/check-ascii.js"
+    "check": "node --check server.js && node scripts/check-ascii.js",
+    "test": "node --test test/caption-server.test.js"
   }
 }

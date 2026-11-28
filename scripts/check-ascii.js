@@ -4,7 +4,7 @@ const fs = require('node:fs');
 const path = require('node:path');
 
 const root = path.join(__dirname, '..');
-const targets = ['launch.ps1', 'ttslive.ps1'];
+const targets = ['launch.ps1', 'ttslive.ps1', 'caption-client.ps1'];
 let failed = false;
 
 for (const name of targets) {

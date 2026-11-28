@@ -21,6 +21,9 @@ jobs:
       - name: Node 语法
         run: node --check server.js
 
+      - name: 字幕接口回归
+        run: npm test
+
       - name: PowerShell 脚本纯 ASCII
         run: node scripts/check-ascii.js
 
@@ -28,7 +31,7 @@ jobs:
         shell: pwsh
         run: |
           $failed = $false
-          foreach ($f in @('launch.ps1', 'ttslive.ps1')) {
+          foreach ($f in @('launch.ps1', 'ttslive.ps1', 'caption-client.ps1')) {
             $errors = $null
             [void][System.Management.Automation.Language.Parser]::ParseFile(
               (Resolve-Path $f), [ref]$null, [ref]$errors)
@@ -39,6 +42,10 @@ jobs:
             }
           }
           if ($failed) { exit 1 }
+
+      - name: 字幕轮询回归
+        shell: pwsh
+        run: ./test/caption-client.test.ps1
 
       - name: XAML 是合法 XML
         shell: pwsh

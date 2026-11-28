@@ -5,6 +5,8 @@ Add-Type -AssemblyName PresentationCore
 Add-Type -AssemblyName WindowsBase
 Add-Type -AssemblyName System.Windows.Forms
 Add-Type -AssemblyName System.Drawing
+Add-Type -AssemblyName System.Net.Http
+. (Join-Path $PSScriptRoot 'caption-client.ps1')
 try {
   Add-Type -TypeDefinition 'using System.Runtime.InteropServices; public class MmyDpi { [DllImport("user32.dll")] public static extern bool SetProcessDPIAware(); }' -ErrorAction Stop
 } catch {}
@@ -68,11 +70,9 @@ $script:opacity = [double]$script:state.opacity
 $script:clickThrough = [bool]$script:state.clickThrough
 if ($script:opacity -le 0 -or $script:opacity -gt 1) { $script:opacity = 0.92 }
 
-$portFile = Join-Path $root '.cache\ttslive-port.txt'
-$script:port = 7788
-if (Test-Path $portFile) {
-  try { $script:port = [int](([IO.File]::ReadAllText($portFile)).Trim()) } catch {}
-}
+$captionPoll = @{ PortFile = (Join-Path $root '.cache\ttslive-port.txt'); Port = 7788; Since = 0L; Instance = ''; Request = $null }
+Update-CaptionPort $captionPoll
+$script:port = $captionPoll.Port
 
 $avatarPath = Join-Path $root 'assets\avatar.jpg'
 $script:avatarBmp = $null
@@ -650,9 +650,7 @@ function Switch-Skin([string]$name) {
 }
 
 function Invoke-LookButton($btn) {
-  # 2026-11-22 改造：服务端现在会记住这一拍的状态（running/ok/error/timeout），
-  # 窗口轮询 GET /look 拿真实结果，成功显示 ✓、失败显示 !，鼠标移上去能看到原因。
-  # 原来三秒后无条件复原，点完等于没反馈。
+  # Poll the server for the result instead of resetting the button on a fixed timer.
   $orig = 'look'
   try {
     if ($btn) {
@@ -667,7 +665,7 @@ function Invoke-LookButton($btn) {
     if ($btn) {
       try {
         $btn.Content = '!'
-        $btn.ToolTip = '发不出去：' + $_.Exception.Message
+        $btn.ToolTip = (Zh '5Y+R5LiN5Ye65Y6777ya') + $_.Exception.Message
         $btn.IsEnabled = $true
       } catch {}
     }
@@ -681,7 +679,7 @@ function Invoke-LookButton($btn) {
       param($s, $e)
       if ((Get-Date) -gt $script:lookDeadline) {
         $s.Stop()
-        try { $btn.Content = '!'; $btn.ToolTip = '等太久没回话'; $btn.IsEnabled = $true } catch {}
+        try { $btn.Content = '!'; $btn.ToolTip = (Zh '562J5aSq5LmF5rKh5Zue6K+d'); $btn.IsEnabled = $true } catch {}
         return
       }
       try {
@@ -694,11 +692,11 @@ function Invoke-LookButton($btn) {
       $s.Stop()
       try {
         if ($st.state -eq 'ok') {
-          $btn.Content = '✓'
-          $btn.ToolTip = '看完了：' + $st.message
+          $btn.Content = (Zh '4pyT')
+          $btn.ToolTip = (Zh '55yL5a6M5LqG77ya') + $st.message
         } else {
           $btn.Content = '!'
-          $btn.ToolTip = '没看成：' + $st.message
+          $btn.ToolTip = (Zh '5rKh55yL5oiQ77ya') + $st.message
         }
         $btn.IsEnabled = $true
         Log-Line ('look -> ' + $st.state + ' ' + $st.message)
@@ -998,11 +996,13 @@ function Show-Caption($data) {
   $script:speed = 1.12
   if ($null -ne $data.speed) { $script:speed = [double]$data.speed }
   $script:sw = [System.Diagnostics.Stopwatch]::StartNew()
-  $script:live = $true
-  try { $script:idleTimer.Stop() } catch {}
-  Set-Idle $false
+  $script:live = [bool]$data.live
+  if ($script:live) {
+    try { $script:idleTimer.Stop() } catch {}
+    Set-Idle $false
+  }
   Log-Line ('caption# ' + $script:index + '/' + $script:total + ' dur=' + $script:duration + ' seq=' + $data.seq + ' pid=' + $PID + ' sw=' + ($null -ne $script:sw))
-  Set-Live $true
+  Set-Live $script:live
   try {
     $w.UpdateLayout()
     Init-Wave
@@ -1121,19 +1121,6 @@ $script:win.Show()
 Apply-Opacity
 Init-Tray
 if ($script:clickThrough) { Set-ClickThrough $true }
-$script:since = 0
-try {
-  $st = Invoke-RestMethod -Uri ('http://127.0.0.1:' + $script:port + '/state') -TimeoutSec 1
-  if ($st.seq) { $script:since = [int]$st.seq }
-} catch {}
-try {
-  $h = Invoke-RestMethod -Uri ('http://127.0.0.1:' + $script:port + '/history?limit=1') -TimeoutSec 1
-  $arr = @($h.items)
-  if ($arr.Count -gt 0) {
-    $last = $arr[$arr.Count - 1]
-    if ($last.text) { $script:lastText = [string]$last.text }
-  }
-} catch {}
 $script:duration = 0.0
 $script:index = 0
 $script:total = 0
@@ -1172,6 +1159,13 @@ $script:aliveTimer.Start()
 try { [IO.File]::WriteAllText($script:aliveFile, [DateTime]::Now.ToString('o')) } catch {}
 Set-Live $false
 
+$captionHandler = New-Object System.Net.Http.HttpClientHandler
+$captionHandler.UseProxy = $false
+$captionHandler.AllowAutoRedirect = $false
+$captionHttp = [System.Net.Http.HttpClient]::new($captionHandler)
+$captionHttp.Timeout = [TimeSpan]::FromSeconds(1)
+$script:lastPollLog = [DateTime]::MinValue
+
 $timer = New-Object System.Windows.Threading.DispatcherTimer
 $timer.Interval = [TimeSpan]::FromMilliseconds(220)
 $timer.Add_Tick({
@@ -1206,20 +1200,31 @@ $timer.Add_Tick({
           }
         } catch {}
       }
-      $uri = 'http://127.0.0.1:' + $script:port + '/next?since=' + $script:since
-      $r = Invoke-RestMethod -Uri $uri -TimeoutSec 1
-      if ($r.has) {
-        $script:since = [int]$r.seq
-        if ([string]::IsNullOrWhiteSpace([string]$r.text) -or (-not $r.live)) {
-          # Playback finished: keep the last line on screen, just dim the LIVE dot.
-          if ($script:live) {
-            $script:live = $false
-            Update-Progress
-            try { $script:idleTimer.Stop(); $script:idleTimer.Start() } catch {}
-          }
-          Set-Live $false
-        } else {
+      $r = $null
+      try {
+        $r = Receive-Caption $captionPoll
+        Start-CaptionRequest $captionHttp $captionPoll
+      } catch {
+        Update-CaptionPort $captionPoll
+        if ($script:port -ne $captionPoll.Port) {
+          $script:port = $captionPoll.Port
+          $captionPoll.Since = 0L
+        }
+        $now = [DateTime]::UtcNow
+        if (($now - $script:lastPollLog).TotalSeconds -ge 15) {
+          $script:lastPollLog = $now
+          Log-Line ('caption poll failed: ' + $_.Exception.Message)
+        }
+      }
+      if ($r) {
+        if (-not [string]::IsNullOrWhiteSpace([string]$r.text) -and
+            ($r.live -or -not $script:lastData -or $script:lastData.seq -ne ($r.seq - 1) -or
+             $script:lastData.instance -ne $r.instance -or $script:lastData.text -cne $r.text)) {
           Show-Caption $r
+        } elseif ($script:live) {
+          $script:live = $false
+          Update-Progress
+          Set-Live $false
         }
       }
       if ($script:live -and $script:sw -and ([double]$script:duration) -gt 0) {
@@ -1245,4 +1250,8 @@ $timer.Add_Tick({
   })
 $timer.Start()
 
-[System.Windows.Threading.Dispatcher]::Run() | Out-Null
+try { [System.Windows.Threading.Dispatcher]::Run() | Out-Null }
+finally {
+  $timer.Stop()
+  $captionHttp.Dispose()
+}
