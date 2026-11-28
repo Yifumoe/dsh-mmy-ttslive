@@ -27,8 +27,44 @@ function readLookLast() {
 }
 
 let latest = { seq: 0, text: '', index: 0, total: 0, prev: '', next: '', live: false, ts: 0 };
+let latestPath;
 let history = []; // 最近的已播句子，旧→新
 let skin = 'a';
+
+function restoreLatest() {
+  try {
+    const saved = JSON.parse(fs.readFileSync(latestPath, 'utf8'));
+    if (!Number.isSafeInteger(saved?.seq) || saved.seq < 1 || saved.seq >= Number.MAX_SAFE_INTEGER ||
+        typeof saved.text !== 'string' || !saved.text.trim()) {
+      console.warn('[ttslive] 忽略无效的末句缓存');
+      return;
+    }
+    latest = {
+      ...latest,
+      seq: saved.seq,
+      text: saved.text,
+      index: Number.isFinite(saved.index) ? saved.index : 0,
+      total: Number.isFinite(saved.total) ? saved.total : 0,
+      ts: Number.isFinite(saved.ts) ? saved.ts : 0,
+      live: false,
+    };
+  } catch (error) {
+    if (error.code !== 'ENOENT') console.warn('[ttslive] 读取末句缓存失败:', error.code || error.name);
+  }
+}
+
+function saveLatest() {
+  if (!latestPath || !latest.text) return;
+  const temp = latestPath + '.' + process.pid + '.tmp';
+  const { seq, text, index, total, ts } = latest;
+  try {
+    fs.writeFileSync(temp, JSON.stringify({ seq, text, index, total, ts }), { encoding: 'utf8', mode: 0o600 });
+    fs.renameSync(temp, latestPath);
+  } catch (error) {
+    console.warn('[ttslive] 保存末句缓存失败:', error.code || error.name);
+    try { fs.unlinkSync(temp); } catch {}
+  }
+}
 
 function send(res, code, obj) {
   const body = JSON.stringify(obj);
@@ -103,12 +139,14 @@ async function route(req, res) {
       ts: Date.now(),
     };
     pushHistory({ seq: latest.seq, text, index: latest.index, total: latest.total, ts: latest.ts });
+    saveLatest();
     return send(res, 200, { ok: true, seq: latest.seq });
   }
 
   // 播放结束：只把 live 置 false，不清文本——字幕窗要留在屏幕上，不消失。
   if (p === '/clear' && req.method === 'POST') {
     latest = { ...latest, seq: latest.seq + 1, live: false, ts: Date.now() };
+    saveLatest();
     return send(res, 200, { ok: true, seq: latest.seq });
   }
 
@@ -203,27 +241,31 @@ function createCaptionServer() {
   });
 }
 
-function listen(i) {
-  if (i >= PORTS.length) {
+function listen(ports, cacheDir, i = 0) {
+  if (i >= ports.length) {
     console.error('[ttslive] 7788-7791 全被占用，放弃');
     process.exit(1);
   }
-  const port = PORTS[i];
   const server = createCaptionServer();
   server.on('error', (err) => {
-    if (err && err.code === 'EADDRINUSE') return listen(i + 1);
+    if (err && err.code === 'EADDRINUSE') return listen(ports, cacheDir, i + 1);
     console.error('[ttslive] 监听失败：', err && err.message);
     process.exit(1);
   });
-  server.listen(port, '127.0.0.1', () => {
-    fs.writeFileSync(path.join(CACHE, 'ttslive-port.txt'), String(port), 'utf8');
+  server.listen(ports[i], '127.0.0.1', () => {
+    const port = server.address().port;
+    fs.writeFileSync(path.join(cacheDir, 'ttslive-port.txt'), String(port), 'utf8');
     console.log('[ttslive] 字幕接口在 http://127.0.0.1:' + port);
   });
 }
 
-if (require.main === module) {
-  fs.mkdirSync(CACHE, { recursive: true });
-  listen(0);
+function startCaptionService({ cacheDir = CACHE, ports = PORTS } = {}) {
+  fs.mkdirSync(cacheDir, { recursive: true });
+  latestPath = path.join(cacheDir, 'ttslive-latest.json');
+  restoreLatest();
+  listen(ports, cacheDir);
 }
 
-module.exports = { createCaptionServer };
+if (require.main === module) startCaptionService();
+
+module.exports = { createCaptionServer, startCaptionService };
