@@ -542,16 +542,17 @@ function Create-Window([string]$skinName) {
   $btnClose = $win.FindName('BtnClose')
   if ($btnClose) { $btnClose.Add_Click({ Exit-App }) }
 
-  # 待机条「看」按钮：POST /look 让服务端起 tools/look-now.mjs，往桌面会话排一条看屏幕请求
+  # Look button: POST /look spawns tools/look-now.mjs (screenshot + local OCR) which
+  # queues a look-screen prompt into the newest desktop session of this workspace.
+  # 2026-11-22: show instant feedback (button text flips to "..." for 3s) so a press
+  # does not look dead while OCR runs for ~10s.
   foreach ($lookName in @('BtnLook', 'BtnLookB')) {
     $lookBtn = $win.FindName($lookName)
     if ($lookBtn) {
       $lookBtn.Add_Click({
-        try {
-          $uri = 'http://127.0.0.1:' + $script:port + '/look'
-          Invoke-RestMethod -Uri $uri -Method Post -Body '{}' -ContentType 'application/json' -TimeoutSec 5 | Out-Null
-          Log-Line 'look -> requested'
-        } catch { Log-Line ('look failed: ' + $_.Exception.Message) }
+        param($sender, $evt)
+        Log-Line 'look click fired'
+        Invoke-LookButton $sender
       })
     }
   }
@@ -564,15 +565,22 @@ function Create-Window([string]$skinName) {
   $win.ShowActivated = $false
   if ($null -eq $script:mX) { $script:mX = -9999.0; $script:mY = -9999.0 }
   # only expand the idle strip when the mouse really moves inside the window
-  # 2026-11-17: 待机条上有「看」按钮，鼠标一进来就展开会让按钮瞬间消失点不到。
-  # 改成：鼠标停在按钮上不展开；否则延迟 700ms 再展开。
+  # 2026-11-17: the idle strip carries the "look" button; expanding as soon as the
+  # mouse enters made the button vanish before it could be clicked.
+  # So: do not expand while the mouse rests on the button; otherwise expand after 700ms.
   $win.Add_MouseMove({
       try {
+        # Judge "the mouse really moved" in screen coords: collapsing/expanding the
+        # window changes relative coords, and using those would misread the relayout as
+        # movement, making the idle strip flicker by itself every 3 seconds.
+        $cp = [System.Windows.Forms.Cursor]::Position
+        $sx = [double]$cp.X
+        $sy = [double]$cp.Y
+        $dx = [math]::Abs($sx - $script:mX)
+        $dy = [math]::Abs($sy - $script:mY)
+        $script:mX = $sx
+        $script:mY = $sy
         $p = $_.GetPosition($script:win)
-        $dx = [math]::Abs($p.X - $script:mX)
-        $dy = [math]::Abs($p.Y - $script:mY)
-        $script:mX = $p.X
-        $script:mY = $p.Y
         if (-not $script:idle) { return }
         if (($dx + $dy) -le 6) { return }
         if (Test-OnLookButton $p) {
@@ -595,8 +603,11 @@ function Create-Window([string]$skinName) {
               } catch {}
             })
           $script:expandTimer = $t
-          $t.Start()
         }
+        # Reset the timer on every move: while the mouse is still travelling it has not
+        # settled, and expanding then would hide the "look" button again.
+        try { $script:expandTimer.Stop() } catch {}
+        $script:expandTimer.Start()
       } catch {}
     })
   return $win
@@ -636,6 +647,64 @@ function Switch-Skin([string]$name) {
   if ($old) { $old.Close() }
   Save-State
   # keep since across skin switch
+}
+
+function Invoke-LookButton($btn) {
+  # 2026-11-22 改造：服务端现在会记住这一拍的状态（running/ok/error/timeout），
+  # 窗口轮询 GET /look 拿真实结果，成功显示 ✓、失败显示 !，鼠标移上去能看到原因。
+  # 原来三秒后无条件复原，点完等于没反馈。
+  $orig = 'look'
+  try {
+    if ($btn) {
+      try { $orig = [string]$btn.Content } catch {}
+      try { $btn.IsEnabled = $false; $btn.Content = '...' } catch {}
+    }
+    $uri = 'http://127.0.0.1:' + $script:port + '/look'
+    Invoke-RestMethod -Uri $uri -Method Post -Body '{}' -ContentType 'application/json' -TimeoutSec 5 | Out-Null
+    Log-Line 'look -> requested'
+  } catch {
+    Log-Line ('look failed: ' + $_.Exception.Message)
+    if ($btn) {
+      try {
+        $btn.Content = '!'
+        $btn.ToolTip = '发不出去：' + $_.Exception.Message
+        $btn.IsEnabled = $true
+      } catch {}
+    }
+    return
+  }
+  if (-not $btn) { return }
+  $poll = New-Object System.Windows.Threading.DispatcherTimer
+  $poll.Interval = [TimeSpan]::FromSeconds(1)
+  $script:lookDeadline = (Get-Date).AddSeconds(60)
+  $poll.Add_Tick({
+      param($s, $e)
+      if ((Get-Date) -gt $script:lookDeadline) {
+        $s.Stop()
+        try { $btn.Content = '!'; $btn.ToolTip = '等太久没回话'; $btn.IsEnabled = $true } catch {}
+        return
+      }
+      try {
+        $st = Invoke-RestMethod -Uri ('http://127.0.0.1:' + $script:port + '/look') -Method Get -TimeoutSec 3
+      } catch { return }
+      if ($st.state -eq 'running') {
+        try { $btn.Content = '.' } catch {}
+        return
+      }
+      $s.Stop()
+      try {
+        if ($st.state -eq 'ok') {
+          $btn.Content = '✓'
+          $btn.ToolTip = '看完了：' + $st.message
+        } else {
+          $btn.Content = '!'
+          $btn.ToolTip = '没看成：' + $st.message
+        }
+        $btn.IsEnabled = $true
+        Log-Line ('look -> ' + $st.state + ' ' + $st.message)
+      } catch {}
+  })
+  $poll.Start()
 }
 
 function Test-OnLookButton([System.Windows.Point]$p) {
@@ -704,7 +773,10 @@ function Set-Idle([bool]$on) {
     $script:idle = $on
     if ($on) { $script:idleSw = [System.Diagnostics.Stopwatch]::StartNew() } else { $script:idleSw = $null }
     Log-Line ('idle -> ' + $on + ' h=' + $target + ' skinH=' + $script:skinH)
-    $wa2 = [System.Windows.Forms.Screen]::PrimaryScreen.WorkingArea
+    # 2026-11-22: WinForms Screen.WorkingArea is in PHYSICAL pixels while the WPF
+    # window's Top/Height are in DIPs. At 125% scaling the mismatch parked the
+    # collapsed strip below the visible screen. Use the DIP work area instead.
+    $wa2 = [System.Windows.SystemParameters]::WorkArea
     $w.Height = $target
     $w.Top = $bottom - $target
     if (($w.Top + $target) -gt [double]$wa2.Bottom) { $w.Top = [double]$wa2.Bottom - $target }
@@ -939,20 +1011,44 @@ function Show-Caption($data) {
   Update-Progress
   if (-not $w.IsVisible) { } # keep hidden if the user minimised it
 $script:lastShown = [DateTime]::Now
-  # Size to content in one step: no intermediate shrink, so it does not flicker.
+  # 2026-11-22: the caption height used to be hard-capped in XAML (MaxHeight
+  # 150/170), so long lines got clipped mid-glyph. Now the caption asks for as
+  # much height as it needs and the window grows with it. Only past 85% of the
+  # working area do we cap the caption box and let it scroll inside, so the
+  # window can never grow off the bottom of the screen.
   try {
     $wa = [System.Windows.SystemParameters]::WorkArea
     $baseH = [double]$script:baseH
     if ($baseH -le 0) { $baseH = 118.0 }
-    $w.UpdateLayout()
     $root = $w.Content
+    $cs = $w.FindName('CapScroll')
+    if ($cs) { $cs.MaxHeight = [double]::PositiveInfinity }
+    $w.UpdateLayout()
     $need = 0.0
     if ($root) {
       $root.Measure((New-Object System.Windows.Size([double]$w.ActualWidth, [double]::PositiveInfinity)))
       $need = [double]$root.DesiredSize.Height
     }
+    # leave room for the taskbar / screen edge
+    $maxH = [math]::Floor([double]$wa.Height * 0.85)
+    if ($maxH -lt ($baseH + 40)) { $maxH = $baseH + 40 }
+    if (($need + 2) -gt $maxH -and $cs) {
+      # how much height the fixed parts (header row / prev line / axis) eat
+      $capNeed = 0.0
+      try {
+        $cs.Measure((New-Object System.Windows.Size([double]$w.ActualWidth, [double]::PositiveInfinity)))
+        $capNeed = [double]$cs.DesiredSize.Height
+      } catch {}
+      $other = [math]::Max(0.0, $need - $capNeed)
+      $allowCap = $maxH - 2 - $other
+      if ($allowCap -lt 64) { $allowCap = 64 }
+      $cs.MaxHeight = $allowCap
+      $w.UpdateLayout()
+      $root.Measure((New-Object System.Windows.Size([double]$w.ActualWidth, [double]::PositiveInfinity)))
+      $need2 = [double]$root.DesiredSize.Height
+      if ($need2 -gt 0) { $need = $need2 }
+    }
     $nh = [math]::Max($baseH, $need + 2)
-    $maxH = [double]$wa.Height - 40
     if ($nh -gt $maxH) { $nh = $maxH }
     if ([math]::Abs($nh - [double]$w.Height) -gt 0.5) {
       $bottom = [double]$w.Top + [double]$w.Height
@@ -963,7 +1059,10 @@ $script:lastShown = [DateTime]::Now
       }
       $w.Height = $nh
       $w.Top = $newTop
-      Log-Line ('caption size h=' + [math]::Round($nh, 1) + ' need=' + [math]::Round($need, 1))
+      # remember the content height so the idle strip restores to it, not to
+      # whatever the window was when it was first created
+      if (-not $script:idle) { $script:skinH = $nh }
+      Log-Line ('caption size h=' + [math]::Round($nh, 1) + ' need=' + [math]::Round($need, 1) + ' max=' + $maxH + ' capMax=' + $(if ($cs) { [math]::Round([double]$cs.MaxHeight, 0) } else { 'n/a' }))
     }
   } catch { Log-Line ('caption size err: ' + $_.Exception.Message) }
 }

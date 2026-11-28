@@ -11,6 +11,19 @@ fs.mkdirSync(CACHE, { recursive: true });
 
 const PORTS = [7788, 7789, 7790, 7791];
 const HISTORY_MAX = 60;
+const LOOK_TIMEOUT_MS = 120000;
+let look = { state: 'idle', at: 0, result: null, error: null };
+
+// 读 .cache/look-last.json 给窗口做「上次看的结果」兜底展示。
+function readLookLast() {
+  try {
+    const p = path.join(__dirname, '..', '.cache', 'look-last.json');
+    const j = JSON.parse(fs.readFileSync(p, 'utf8'));
+    return { at: j.at || 0, sessionId: j.sessionId || '', lineCount: j.lineCount || 0 };
+  } catch {
+    return null;
+  }
+}
 
 let latest = { seq: 0, text: '', index: 0, total: 0, prev: '', next: '', live: false, ts: 0 };
 let history = []; // 最近的已播句子，旧→新
@@ -117,9 +130,14 @@ async function route(req, res) {
   }
 
   // 待机条「看」按钮：起一个后台脚本，往当前桌面会话排一条看屏幕请求。
-  // 不在服务进程里 await，窗口点完立刻拿到 200，失败只落 .cache/look-request.log。
+  // 2026-11-22：原来 spawn 完立刻回 200、窗口 3 秒后一律复原，导致「点完看不出成没成」。
+  // 现在把这一拍的状态记在 look 里，窗口轮询 /look 拿真实结果（ok/error/running）。
   if (p === '/look' && req.method === 'POST') {
+    if (look.state === 'running' && Date.now() - look.at < LOOK_TIMEOUT_MS) {
+      return send(res, 200, { ok: true, state: 'running', message: '还在看' });
+    }
     const script = path.resolve(__dirname, '..', 'tools', 'look-now.mjs');
+    look = { state: 'running', at: Date.now(), result: null, error: null };
     try {
       const child = spawn(process.execPath, [script], {
         cwd: path.resolve(__dirname, '..'),
@@ -128,11 +146,43 @@ async function route(req, res) {
         windowsHide: true,
       });
       child.unref();
-      console.log('[look] requested t=' + Date.now());
-      return send(res, 200, { ok: true, queued: true });
+      look.at = Date.now();
+      console.log('[look] requested t=' + look.at);
+      return send(res, 200, { ok: true, state: 'running', message: '开始看' });
     } catch (e) {
-      return send(res, 500, { ok: false, error: String(e?.message ?? e) });
+      look = { state: 'error', at: Date.now(), result: null, error: String(e?.message ?? e) };
+      return send(res, 500, { ok: false, state: 'error', error: look.error });
     }
+  }
+
+  if (p === '/look' && req.method === 'GET') {
+    let state = look.state;
+    if (state === 'running' && Date.now() - look.at > LOOK_TIMEOUT_MS) {
+      state = 'timeout';
+      look = { ...look, state: 'timeout', error: '超时没回话' };
+    }
+    return send(res, 200, {
+      ok: state === 'ok',
+      state,
+      message: look.result || look.error || '',
+      at: look.at,
+      elapsed: look.at ? Date.now() - look.at : 0,
+      last: readLookLast(),
+    });
+  }
+
+  // 后台脚本回填结果：POST /look-result { ok, message }
+  if (p === '/look-result' && req.method === 'POST') {
+    const body = await readBody(req);
+    const okFlag = body.ok !== false;
+    look = {
+      state: okFlag ? 'ok' : 'error',
+      at: Date.now(),
+      result: okFlag ? String(body.message || '看完了') : null,
+      error: okFlag ? null : String(body.message || '失败'),
+    };
+    console.log('[look] result ok=' + okFlag + ' msg=' + String(body.message || '').slice(0, 60));
+    return send(res, 200, { ok: true });
   }
 
   return send(res, 404, { ok: false, error: 'not found' });

@@ -30,9 +30,12 @@
               <TextBlock x:Name="TagText" Text="台词" FontSize="10" Foreground="#23799D"/>
             </Border>
           </StackPanel>
-          <TextBlock x:Name="Caption" Text="字幕在这里。"
-                     FontSize="21" Foreground="#203849" TextWrapping="Wrap"
-                     LineHeight="28" MaxHeight="170" Margin="0,4,0,0"/>
+          <ScrollViewer x:Name="CapScroll" VerticalScrollBarVisibility="Auto"
+                        HorizontalScrollBarVisibility="Disabled" Focusable="False" Margin="0,4,0,0">
+            <TextBlock x:Name="Caption" Text="字幕在这里。"
+                       FontSize="21" Foreground="#203849" TextWrapping="Wrap"
+                       LineHeight="28"/>
+          </ScrollViewer>
         </StackPanel>
 
         <StackPanel Grid.Column="2" VerticalAlignment="Center" HorizontalAlignment="Right" Margin="0,0,26,0">
@@ -59,7 +62,7 @@
             <Button x:Name="BtnLook" Content="看屏" Width="40" Height="20" FontSize="11"
                     Foreground="#176B91" Background="#E4F1F8" BorderBrush="#8FB9CE" BorderThickness="1"
                     Padding="0" VerticalAlignment="Center" Margin="0,0,10,0" Cursor="Hand"
-                    ToolTip="看一眼屏幕"/>
+                    ToolTip="点一下开始看，再点一下停止"/>
             <TextBlock x:Name="IdleHint" Text="已收起 · 静默 3.0s" FontSize="10"
                        Foreground="#5A7286" VerticalAlignment="Center"/>
             <TextBlock x:Name="IdleCounter" Text="01 / 01" FontSize="10"
