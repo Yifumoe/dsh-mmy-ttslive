@@ -6,11 +6,11 @@ const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 
-async function start(t) {
+async function start(t, options) {
   const serverPath = require.resolve('../server.js');
   delete require.cache[serverPath];
   const { createCaptionServer } = require(serverPath);
-  const server = createCaptionServer();
+  const server = createCaptionServer(options);
   t.after(() => new Promise((resolve) => server.close(resolve)));
   server.listen(0, '127.0.0.1');
   await once(server, 'listening');
@@ -19,15 +19,16 @@ async function start(t) {
 
 function requester(port) {
   const base = 'http://127.0.0.1:' + port;
-  return async (path, body) => {
+  return async (path, body, { token, status = 200 } = {}) => {
     const options = { headers: { connection: 'close' } };
+    if (token) options.headers.authorization = 'Bearer ' + token;
     if (body !== undefined) {
       options.method = 'POST';
       options.headers['content-type'] = 'application/json';
       options.body = JSON.stringify(body);
     }
     const response = await fetch(base + path, options);
-    assert.equal(response.status, 200);
+    assert.equal(response.status, status);
     return response.json();
   };
 }
@@ -155,4 +156,61 @@ test('a corrupt caption cache does not prevent playback or replacement of the ca
   assert.equal(empty.seq, 0);
   await service.request('/caption', { text: 'usable again' });
   assert.equal(JSON.parse(fs.readFileSync(fixture.snapshot, 'utf8')).text, 'usable again');
+});
+
+test('look is disabled by default, with no token issuance, and captions still work', async (t) => {
+  let launches = 0;
+  const request = await start(t, { runLook: () => { launches++; } });
+  await request('/look', {}, { status: 403 });
+  await request('/look', undefined, { status: 403 });
+  await request('/look-result', {}, { status: 403 });
+  await request('/look-auth', {}, { status: 404 });
+  assert.equal(launches, 0);
+  await request('/caption', { text: 'caption without a token' });
+  assert.equal((await request('/next')).live, true);
+  await request('/clear', {});
+  assert.equal((await request('/next')).live, false);
+});
+
+test('look authorizes window and helper separately and binds a one-time result to one request', async (t) => {
+  const windowToken = 'a'.repeat(64);
+  const runs = [];
+  let time = 1000;
+  const request = await start(t, { lookWindowToken: windowToken, runLook: (run) => runs.push(run), now: () => time });
+  const window = { token: windowToken };
+  await request('/look', {}, { status: 401 });
+  await request('/look', undefined, { token: 'invalid', status: 401 });
+  await request('/look-result', {}, { token: windowToken, status: 401 });
+  assert.equal(runs.length, 0);
+
+  const first = await request('/look', {}, window);
+  const duplicate = await request('/look', {}, window);
+  assert.equal(duplicate.requestId, first.requestId);
+  assert.equal(runs.length, 1);
+  const [oldRun] = runs;
+  assert.equal(oldRun.requestId, first.requestId);
+  assert.equal(oldRun.port > 0, true);
+  assert.equal(first.deadline - time, 120_000);
+  assert.equal(JSON.stringify(first).includes(oldRun.resultToken), false);
+  await request('/look', undefined, { token: oldRun.resultToken, status: 401 });
+
+  time = first.deadline;
+  assert.equal((await request('/look', undefined, window)).state, 'timeout');
+  const second = await request('/look', {}, window);
+  assert.equal(runs.length, 2);
+  const newRun = runs[1];
+  assert.notEqual(newRun.resultToken, oldRun.resultToken);
+  const result = { requestId: second.requestId, ok: true, message: 'mock result' };
+  await request('/look-result', result, { token: oldRun.resultToken, status: 401 });
+  await request('/look-result', { ...result, requestId: first.requestId }, { token: newRun.resultToken, status: 409 });
+  await request('/look-result', { requestId: second.requestId }, { token: newRun.resultToken, status: 400 });
+  oldRun.onError();
+  assert.equal((await request('/look', undefined, window)).state, 'running');
+
+  await request('/look-result', result, { token: newRun.resultToken });
+  await request('/look-result', { ...result, message: 'replayed' }, { token: newRun.resultToken, status: 401 });
+  const completed = await request('/look', undefined, window);
+  assert.equal(completed.state, 'ok');
+  assert.equal(completed.message, result.message);
+  assert.equal(JSON.stringify(completed).includes(newRun.resultToken), false);
 });

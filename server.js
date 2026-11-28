@@ -4,7 +4,7 @@
 const http = require('node:http');
 const fs = require('node:fs');
 const path = require('node:path');
-const { randomUUID } = require('node:crypto');
+const { randomBytes, randomUUID, timingSafeEqual } = require('node:crypto');
 const { spawn } = require('node:child_process');
 
 const CACHE = path.join(__dirname, '.cache');
@@ -13,7 +13,6 @@ const PORTS = [7788, 7789, 7790, 7791];
 const HISTORY_MAX = 60;
 const instance = randomUUID();
 const LOOK_TIMEOUT_MS = 120000;
-let look = { state: 'idle', at: 0, result: null, error: null };
 
 // 读 .cache/look-last.json 给窗口做「上次看的结果」兜底展示。
 function readLookLast() {
@@ -99,9 +98,10 @@ function pushHistory(entry) {
   if (history.length > HISTORY_MAX) history = history.slice(-HISTORY_MAX);
 }
 
-async function route(req, res) {
+async function route(req, res, handleLook) {
   const url = new URL(req.url, 'http://127.0.0.1');
   const p = url.pathname;
+  if (p === '/look' || p === '/look-result') return handleLook(req, res, p);
 
   if (p === '/health') return send(res, 200, { ok: true, seq: latest.seq, skin });
 
@@ -172,68 +172,94 @@ async function route(req, res) {
     });
   }
 
-  // 待机条「看」按钮：起一个后台脚本，往当前桌面会话排一条看屏幕请求。
-  // 2026-11-22：原来 spawn 完立刻回 200、窗口 3 秒后一律复原，导致「点完看不出成没成」。
-  // 现在把这一拍的状态记在 look 里，窗口轮询 /look 拿真实结果（ok/error/running）。
-  if (p === '/look' && req.method === 'POST') {
-    if (look.state === 'running' && Date.now() - look.at < LOOK_TIMEOUT_MS) {
-      return send(res, 200, { ok: true, state: 'running', message: '还在看' });
-    }
-    const script = path.resolve(__dirname, '..', 'tools', 'look-now.mjs');
-    look = { state: 'running', at: Date.now(), result: null, error: null };
-    try {
-      const child = spawn(process.execPath, [script], {
-        cwd: path.resolve(__dirname, '..'),
-        detached: true,
-        stdio: 'ignore',
-        windowsHide: true,
-      });
-      child.unref();
-      look.at = Date.now();
-      console.log('[look] requested t=' + look.at);
-      return send(res, 200, { ok: true, state: 'running', message: '开始看' });
-    } catch (e) {
-      look = { state: 'error', at: Date.now(), result: null, error: String(e?.message ?? e) };
-      return send(res, 500, { ok: false, state: 'error', error: look.error });
-    }
-  }
-
-  if (p === '/look' && req.method === 'GET') {
-    let state = look.state;
-    if (state === 'running' && Date.now() - look.at > LOOK_TIMEOUT_MS) {
-      state = 'timeout';
-      look = { ...look, state: 'timeout', error: '超时没回话' };
-    }
-    return send(res, 200, {
-      ok: state === 'ok',
-      state,
-      message: look.result || look.error || '',
-      at: look.at,
-      elapsed: look.at ? Date.now() - look.at : 0,
-      last: readLookLast(),
-    });
-  }
-
-  // 后台脚本回填结果：POST /look-result { ok, message }
-  if (p === '/look-result' && req.method === 'POST') {
-    const body = await readBody(req);
-    const okFlag = body.ok !== false;
-    look = {
-      state: okFlag ? 'ok' : 'error',
-      at: Date.now(),
-      result: okFlag ? String(body.message || '看完了') : null,
-      error: okFlag ? null : String(body.message || '失败'),
-    };
-    console.log('[look] result ok=' + okFlag + ' msg=' + String(body.message || '').slice(0, 60));
-    return send(res, 200, { ok: true });
-  }
-
   return send(res, 404, { ok: false, error: 'not found' });
 }
 
-function createCaptionServer() {
+function authorized(req, token) {
+  if (typeof req.headers.authorization !== 'string' || !token) return false;
+  const actual = Buffer.from(req.headers.authorization);
+  const expected = Buffer.from('Bearer ' + token);
+  return actual.length === expected.length && timingSafeEqual(actual, expected);
+}
+
+function launchLook({ requestId, resultToken, port, onError }) {
+  const host = path.resolve(__dirname, '..');
+  const child = spawn(process.execPath, [path.join(host, 'tools', 'look-now.mjs')], {
+    cwd: host,
+    detached: true,
+    stdio: 'ignore',
+    windowsHide: true,
+    env: { ...process.env, TTSLIVE_LOOK_REQUEST_ID: requestId,
+      TTSLIVE_LOOK_RESULT_TOKEN: resultToken, TTSLIVE_LOOK_RESULT_PORT: String(port) },
+  });
+  child.once('error', onError);
+  child.once('exit', (code, signal) => { if (code !== 0 || signal) onError(); });
+  child.unref();
+}
+
+function createLookHandler({ lookWindowToken, runLook = launchLook, now = Date.now } = {}) {
+  const enabled = typeof lookWindowToken === 'string' && /^[0-9a-f]{64}$/.test(lookWindowToken);
+  let current = { state: 'idle', requestId: null, deadline: 0, message: '' };
+  let resultToken = null;
+
+  function finish(state, message) {
+    current = { ...current, state, message };
+    resultToken = null;
+  }
+
+  function expire() {
+    if (current.state === 'running' && now() >= current.deadline) finish('timeout', '超时没回话');
+  }
+
+  return async (req, res, pathname) => {
+    if (!enabled) return send(res, 403, { ok: false, error: 'look disabled' });
+    if (pathname === '/look-result' && req.method === 'POST') {
+      expire();
+      const token = resultToken;
+      if (!authorized(req, token)) return send(res, 401, { ok: false, error: 'unauthorized' });
+      const body = await readBody(req);
+      // Recheck after reading the body: expiry, a new request or another callback may have won.
+      expire();
+      if (token !== resultToken || body?.requestId !== current.requestId) {
+        return send(res, 409, { ok: false, error: 'request is no longer current' });
+      }
+      if (typeof body.ok !== 'boolean' || typeof body.message !== 'string') {
+        return send(res, 400, { ok: false, error: 'invalid result' });
+      }
+      finish(body.ok ? 'ok' : 'error', body.message.slice(0, 1000));
+      return send(res, 200, { ok: true });
+    }
+
+    if (pathname !== '/look' || !['GET', 'POST'].includes(req.method)) {
+      return send(res, 405, { ok: false, error: 'method not allowed' });
+    }
+    if (!authorized(req, lookWindowToken)) return send(res, 401, { ok: false, error: 'unauthorized' });
+    expire();
+    if (req.method === 'GET') {
+      return send(res, 200, { ok: current.state === 'ok', ...current, last: readLookLast() });
+    }
+    if (current.state === 'running') return send(res, 200, { ok: true, ...current });
+
+    const requestId = randomUUID();
+    resultToken = randomBytes(32).toString('hex');
+    current = { state: 'running', requestId, deadline: now() + LOOK_TIMEOUT_MS, message: '开始看' };
+    const onError = () => {
+      if (current.requestId === requestId && current.state === 'running') finish('error', '看屏助手启动或执行失败');
+    };
+    try {
+      runLook({ requestId, resultToken, port: req.socket.localPort, onError });
+    } catch {
+      onError();
+    }
+    const ok = current.state === 'running';
+    return send(res, ok ? 200 : 500, { ok, ...current });
+  };
+}
+
+function createCaptionServer(options) {
+  const handleLook = createLookHandler(options);
   return http.createServer((req, res) => {
-    route(req, res).catch((err) => {
+    route(req, res, handleLook).catch((err) => {
       try {
         send(res, 500, { ok: false, error: String(err && err.message) });
       } catch {}
@@ -241,14 +267,14 @@ function createCaptionServer() {
   });
 }
 
-function listen(ports, cacheDir, i = 0) {
+function listen(ports, cacheDir, options, i = 0) {
   if (i >= ports.length) {
     console.error('[ttslive] 7788-7791 全被占用，放弃');
     process.exit(1);
   }
-  const server = createCaptionServer();
+  const server = createCaptionServer(options);
   server.on('error', (err) => {
-    if (err && err.code === 'EADDRINUSE') return listen(ports, cacheDir, i + 1);
+    if (err && err.code === 'EADDRINUSE') return listen(ports, cacheDir, options, i + 1);
     console.error('[ttslive] 监听失败：', err && err.message);
     process.exit(1);
   });
@@ -263,7 +289,9 @@ function startCaptionService({ cacheDir = CACHE, ports = PORTS } = {}) {
   fs.mkdirSync(cacheDir, { recursive: true });
   latestPath = path.join(cacheDir, 'ttslive-latest.json');
   restoreLatest();
-  listen(ports, cacheDir);
+  const lookWindowToken = process.env.TTSLIVE_ENABLE_LOOK === '1' ? process.env.TTSLIVE_LOOK_WINDOW_TOKEN : undefined;
+  delete process.env.TTSLIVE_LOOK_WINDOW_TOKEN;
+  listen(ports, cacheDir, { lookWindowToken });
 }
 
 if (require.main === module) startCaptionService();

@@ -79,7 +79,19 @@ DSH 里正常不用手动：`mmy_say` 说话前会自动拉起。端口默认 `7
 
 服务会把末句和序号保存在本地 `.cache/ttslive-latest.json`。重启后按已结束状态恢复末句，下一句照常开始播报，历史列表仍只记录本次运行的字幕。清除这份缓存可移除重启时恢复的末句。
 
-接口**没有鉴权**，只绑 `127.0.0.1`；不发 CORS 头，浏览器网页不能跨源往里推字幕，但本机任意进程仍可发 HTTP，别把端口转发到局域网。
+字幕接口沿用原协议，只绑定 `127.0.0.1`，不要求凭证。请保持端口仅供本机使用。
+
+### 可选看屏
+
+看屏默认关闭。确认宿主已安装带授权回填的 `tools/look-now.mjs` 后，先退出字幕窗并停止字幕服务。在受信任的 PowerShell 会话里用以下命令同时启动两者：
+
+```powershell
+$env:TTSLIVE_ENABLE_LOOK = '1'
+try { powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\launch.ps1 }
+finally { Remove-Item Env:TTSLIVE_ENABLE_LOOK -ErrorAction SilentlyContinue }
+```
+
+启动器为这对进程生成仅在内存里持有的窗口凭证。单独重开窗口时字幕仍可用，看屏需重新用这一对进程启动。看屏触发和结果查询需要窗口凭证，助手的回填凭证只用于当前请求且只能成功一次。常规字幕接线保持原样。
 
 ## 和 TTS 接线
 

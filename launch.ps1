@@ -53,27 +53,57 @@ try {
   if ($r.StatusCode -eq 200) { $health = $true }
 } catch {}
 
-if (-not $health) {
-  try {
-    Start-Process -FilePath $node -ArgumentList 'server.js' -WorkingDirectory $root -WindowStyle Hidden
-    Log 'started server.js'
-  } catch { Log ('server start failed: ' + $_.Exception.Message) }
-  Start-Sleep -Milliseconds 700
-} else {
-  Log 'server already up'
-}
-
 $ui = Get-CimInstance Win32_Process -Filter "Name='powershell.exe' OR Name='pwsh.exe'" -ErrorAction SilentlyContinue |
   Where-Object { $_.CommandLine -match 'ttslive\.ps1' -and $_.CommandLine -notmatch 'launch\.ps1|Get-CimInstance' }
 
-if (-not $ui) {
-  try {
+$enableLook = $env:TTSLIVE_ENABLE_LOOK -eq '1'
+Remove-Item Env:TTSLIVE_LOOK_WINDOW_TOKEN, Env:TTSLIVE_LOOK_WINDOW_PORT -ErrorAction SilentlyContinue
+if ($enableLook -and ($health -or $ui)) {
+  Log 'look setup requires starting both the server and window together; stop both, then retry'
+  exit 1
+}
+
+try {
+  if ($enableLook) {
+    $rng = [Security.Cryptography.RandomNumberGenerator]::Create()
+    try {
+      $bytes = [byte[]]::new(32)
+      $rng.GetBytes($bytes)
+      $env:TTSLIVE_LOOK_WINDOW_TOKEN = [BitConverter]::ToString($bytes).Replace('-', '').ToLowerInvariant()
+    } finally { $rng.Dispose() }
+  }
+
+  if (-not $health) {
+    $server = Start-Process -FilePath $node -ArgumentList 'server.js' -WorkingDirectory $root -WindowStyle Hidden -PassThru -ErrorAction Stop
+    Log 'started server.js'
+    if ($enableLook) {
+      # Pass credentials only after confirming the new child owns the published listener.
+      $until = [DateTime]::UtcNow.AddSeconds(5)
+      do {
+        Start-Sleep -Milliseconds 125
+        $server.Refresh()
+        if ($server.HasExited) { throw 'caption server exited before ready' }
+        $published = 0
+        try { [void][int]::TryParse(([IO.File]::ReadAllText($portFile)).Trim(), [ref]$published) } catch {}
+        if ($published -gt 0 -and $published -le 65535) {
+          $listener = Get-NetTCPConnection -LocalAddress '127.0.0.1' -LocalPort $published -State Listen -OwningProcess $server.Id -ErrorAction SilentlyContinue
+          if ($listener) { $env:TTSLIVE_LOOK_WINDOW_PORT = [string]$published; break }
+        }
+      } while ([DateTime]::UtcNow -lt $until)
+      if (-not $env:TTSLIVE_LOOK_WINDOW_PORT) { throw 'could not verify the caption listener for look' }
+    } else { Start-Sleep -Milliseconds 700 }
+  } else { Log 'server already up' }
+
+  if (-not $ui) {
+    $windowPath = '"' + (Join-Path $root 'ttslive.ps1') + '"'
     Start-Process -FilePath $ps -WindowStyle Hidden -ArgumentList @(
-      '-NoProfile', '-ExecutionPolicy', 'Bypass', '-WindowStyle', 'Hidden',
-      '-File', (Join-Path $root 'ttslive.ps1')
-    )
+      '-NoProfile', '-ExecutionPolicy', 'Bypass', '-WindowStyle', 'Hidden', '-File', $windowPath
+    ) -ErrorAction Stop
     Log ('started ttslive.ps1 via ' + $ps)
-  } catch { Log ('window start failed: ' + $_.Exception.Message) }
-} else {
-  Log ('window already up pid=' + ($ui | Select-Object -First 1).ProcessId)
+  } else { Log ('window already up pid=' + ($ui | Select-Object -First 1).ProcessId) }
+} catch {
+  Log ('startup failed: ' + $_.Exception.Message)
+  exit 1
+} finally {
+  Remove-Item Env:TTSLIVE_LOOK_WINDOW_TOKEN, Env:TTSLIVE_LOOK_WINDOW_PORT -ErrorAction SilentlyContinue
 }

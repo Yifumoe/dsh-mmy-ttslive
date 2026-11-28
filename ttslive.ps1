@@ -73,6 +73,13 @@ if ($script:opacity -le 0 -or $script:opacity -gt 1) { $script:opacity = 0.92 }
 $captionPoll = @{ PortFile = (Join-Path $root '.cache\ttslive-port.txt'); Port = 7788; Since = 0L; Instance = ''; Request = $null }
 Update-CaptionPort $captionPoll
 $script:port = $captionPoll.Port
+$script:lookToken = $env:TTSLIVE_LOOK_WINDOW_TOKEN
+$script:lookPort = 0
+[void][int]::TryParse($env:TTSLIVE_LOOK_WINDOW_PORT, [ref]$script:lookPort)
+Remove-Item Env:TTSLIVE_LOOK_WINDOW_TOKEN, Env:TTSLIVE_LOOK_WINDOW_PORT -ErrorAction SilentlyContinue
+$script:lookEnabled = $script:lookToken -cmatch '^[0-9a-f]{64}$' -and $script:lookPort -gt 0 -and $script:lookPort -le 65535
+$script:lookPoll = $null
+$script:lookButton = $null
 
 $avatarPath = Join-Path $root 'assets\avatar.jpg'
 $script:avatarBmp = $null
@@ -224,6 +231,7 @@ function Show-Window {
 }
 
 function Exit-App {
+  Stop-LookPoll
   try { if ($script:tray) { $script:tray.Visible = $false; $script:tray.Dispose() } } catch {}
   # 2026-11-09: release the capture before shutdown so the desktop gets its
   # left button back even if the process lingers for a moment.
@@ -548,7 +556,11 @@ function Create-Window([string]$skinName) {
   # does not look dead while OCR runs for ~10s.
   foreach ($lookName in @('BtnLook', 'BtnLookB')) {
     $lookBtn = $win.FindName($lookName)
-    if ($lookBtn) {
+    if ($lookBtn -and -not $script:lookEnabled) {
+      $lookBtn.IsEnabled = $false
+      $lookBtn.ToolTip = (Zh '5pyq5ZCv55So55yL5bGP')
+      [System.Windows.Controls.ToolTipService]::SetShowOnDisabled($lookBtn, $true)
+    } elseif ($lookBtn) {
       $lookBtn.Add_Click({
         param($sender, $evt)
         Log-Line 'look click fired'
@@ -644,65 +656,71 @@ function Switch-Skin([string]$name) {
   if ($script:clickThrough) { Set-ClickThrough $true }
   Restore-Caption
   if ($script:idle) { Set-Idle $true }
+  Stop-LookPoll
   if ($old) { $old.Close() }
   Save-State
   # keep since across skin switch
 }
 
-function Invoke-LookButton($btn) {
-  # Poll the server for the result instead of resetting the button on a fixed timer.
-  $orig = 'look'
+function Stop-LookPoll {
+  if ($script:lookPoll) { $script:lookPoll.Stop() }
+  $script:lookPoll = $null
+  $script:lookButton = $null
+}
+
+function Request-Look([System.Net.Http.HttpMethod]$method) {
+  $uri = 'http://127.0.0.1:' + $script:lookPort + '/look'
+  $req = [System.Net.Http.HttpRequestMessage]::new($method, $uri)
   try {
-    if ($btn) {
-      try { $orig = [string]$btn.Content } catch {}
-      try { $btn.IsEnabled = $false; $btn.Content = '...' } catch {}
-    }
-    $uri = 'http://127.0.0.1:' + $script:port + '/look'
-    Invoke-RestMethod -Uri $uri -Method Post -Body '{}' -ContentType 'application/json' -TimeoutSec 5 | Out-Null
-    Log-Line 'look -> requested'
+    $req.Headers.Authorization = [System.Net.Http.Headers.AuthenticationHeaderValue]::new('Bearer', $script:lookToken)
+    $response = $captionHttp.SendAsync($req).GetAwaiter().GetResult()
+    try {
+      [void]$response.EnsureSuccessStatusCode()
+      $response.Content.ReadAsStringAsync().GetAwaiter().GetResult() | ConvertFrom-Json
+    } finally { $response.Dispose() }
+  } finally { $req.Dispose() }
+}
+
+function Complete-LookButton([bool]$ok, [string]$message) {
+  $btn = $script:lookButton
+  Stop-LookPoll
+  if (-not $btn) { return }
+  $btn.Content = if ($ok) { Zh '4pyT' } else { '!' }
+  $btn.ToolTip = $message
+  $btn.IsEnabled = $script:lookEnabled
+}
+
+function Invoke-LookButton($btn) {
+  if (-not $btn -or -not $script:lookEnabled -or $script:lookPoll) { return }
+  $script:lookButton = $btn
+  $btn.IsEnabled = $false
+  $btn.Content = '...'
+  try {
+    $started = Request-Look ([System.Net.Http.HttpMethod]::Post)
+    if (-not $started.requestId -or -not $started.deadline) { throw 'invalid look response' }
+    $script:lookRequestId = [string]$started.requestId
+    $script:lookDeadline = [DateTimeOffset]::FromUnixTimeMilliseconds([long]$started.deadline)
   } catch {
-    Log-Line ('look failed: ' + $_.Exception.Message)
-    if ($btn) {
-      try {
-        $btn.Content = '!'
-        $btn.ToolTip = (Zh '5Y+R5LiN5Ye65Y6777ya') + $_.Exception.Message
-        $btn.IsEnabled = $true
-      } catch {}
-    }
+    Complete-LookButton $false (Zh '5Y+R5LiN5Ye65Y67')
     return
   }
-  if (-not $btn) { return }
-  $poll = New-Object System.Windows.Threading.DispatcherTimer
-  $poll.Interval = [TimeSpan]::FromSeconds(1)
-  $script:lookDeadline = (Get-Date).AddSeconds(60)
-  $poll.Add_Tick({
-      param($s, $e)
-      if ((Get-Date) -gt $script:lookDeadline) {
-        $s.Stop()
-        try { $btn.Content = '!'; $btn.ToolTip = (Zh '562J5aSq5LmF5rKh5Zue6K+d'); $btn.IsEnabled = $true } catch {}
-        return
+  $script:lookPoll = New-Object System.Windows.Threading.DispatcherTimer
+  $script:lookPoll.Interval = [TimeSpan]::FromSeconds(1)
+  $script:lookPoll.Add_Tick({
+    try {
+      $status = Request-Look ([System.Net.Http.HttpMethod]::Get)
+      if ($status.requestId -ne $script:lookRequestId) {
+        Complete-LookButton $false (Zh '562J5aSq5LmF5rKh5Zue6K+d')
+      } elseif ($status.state -ne 'running') {
+        Complete-LookButton ($status.state -eq 'ok') ([string]$status.message)
       }
-      try {
-        $st = Invoke-RestMethod -Uri ('http://127.0.0.1:' + $script:port + '/look') -Method Get -TimeoutSec 3
-      } catch { return }
-      if ($st.state -eq 'running') {
-        try { $btn.Content = '.' } catch {}
-        return
+    } catch {
+      if ([DateTimeOffset]::UtcNow -ge $script:lookDeadline) {
+        Complete-LookButton $false (Zh '562J5aSq5LmF5rKh5Zue6K+d')
       }
-      $s.Stop()
-      try {
-        if ($st.state -eq 'ok') {
-          $btn.Content = (Zh '4pyT')
-          $btn.ToolTip = (Zh '55yL5a6M5LqG77ya') + $st.message
-        } else {
-          $btn.Content = '!'
-          $btn.ToolTip = (Zh '5rKh55yL5oiQ77ya') + $st.message
-        }
-        $btn.IsEnabled = $true
-        Log-Line ('look -> ' + $st.state + ' ' + $st.message)
-      } catch {}
+    }
   })
-  $poll.Start()
+  $script:lookPoll.Start()
 }
 
 function Test-OnLookButton([System.Windows.Point]$p) {
